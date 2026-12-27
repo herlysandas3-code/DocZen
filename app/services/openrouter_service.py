@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import asyncio
 import httpx
 
 from app.models import (
@@ -13,12 +14,20 @@ from app.models import (
 from app.services.alerts_service import raise_alert
 from app.settings_store import load_settings
 
+# Fallback list used only when the live OpenRouter catalog cannot be fetched.
+# Verified against https://openrouter.ai/api/v1/models on 2026-12-27.
+# NOTE: free (:free) models are removed/renamed by providers without notice
+# (e.g. deepseek/deepseek-r1-0528:free, meta-llama/llama-3.3-70b-instruct:free,
+# qwen/qwen3-235b-a22b:free and mistralai/mistral-small-3.1-24b-instruct:free
+# all disappeared). The live fetch below is the primary source.
 FREE_OPENROUTER_MODELS = [
     {"id": "openrouter/free", "name": "OpenRouter Auto Free Router (Recommended)"},
-    {"id": "meta-llama/llama-3.3-70b-instruct:free", "name": "Llama 3.3 70B Instruct (Free)"},
-    {"id": "deepseek/deepseek-r1-0528:free", "name": "DeepSeek R1 0528 (Free)"},
-    {"id": "qwen/qwen3-235b-a22b:free", "name": "Qwen 3 235B (Free)"},
-    {"id": "mistralai/mistral-small-3.1-24b-instruct:free", "name": "Mistral Small 3.1 24B (Free)"},
+    {"id": "z-ai/glm-5.3:free", "name": "GLM 5.3 (Free)"},
+    {"id": "nvidia/nemotron-3-ultra-550b-a55b:free", "name": "Nemotron 3 Ultra 550B (Free)"},
+    {"id": "nvidia/nemotron-3.5-super-vl:free", "name": "Nemotron 3.5 Super VL (Free)"},
+    {"id": "google/gemma-4-31b-it:free", "name": "Gemma 4 31B IT (Free)"},
+    {"id": "google/gemma-4-26b-a4b-it:free", "name": "Gemma 4 26B A4B IT (Free)"},
+    {"id": "particle-ai/particle-1:free", "name": "Particle-1 (Free)"},
 ]
 
 _CACHED_FREE_MODELS: list[dict] = []
@@ -44,7 +53,12 @@ async def fetch_live_free_models() -> list[dict]:
                     mid = str(m.get("id", ""))
                     pricing = m.get("pricing") or {}
                     is_zero = str(pricing.get("prompt", "")) == "0" and str(pricing.get("completion", "")) == "0"
-                    if mid and mid not in seen and (mid.endswith(":free") or is_zero):
+                    modality = str((m.get("architecture") or {}).get("modality") or "")
+                    # Only text-in/text-out chat models can write scripts.
+                    # Skips audio/image-output models (e.g. google/lyria-*)
+                    # that also happen to be priced at zero.
+                    is_chat_text = modality.endswith("->text") and "audio" not in modality
+                    if mid and mid not in seen and is_chat_text and (mid.endswith(":free") or is_zero):
                         seen.add(mid)
                         live.append({"id": mid, "name": str(m.get("name") or mid)})
                 if len(live) > 1:
@@ -55,6 +69,24 @@ async def fetch_live_free_models() -> list[dict]:
         pass
 
     return FREE_OPENROUTER_MODELS
+
+
+def build_candidate_models(primary_model: str | None, live_models: list[dict]) -> list[str]:
+    """Ordered, de-duplicated model list to try for one generation.
+
+    The auto router (``openrouter/free``) is always first: it internally
+    routes to a currently-available free provider, so it survives providers
+    removing individual ``:free`` models. The user's configured model and
+    the live catalog follow. Dead models (removed upstream, e.g.
+    ``deepseek/deepseek-r1-0528:free``) simply fail fast and the loop moves
+    on -- they must never block the working models behind them.
+    """
+    live_ids = [str(m.get("id") or "") for m in live_models if m.get("id")]
+    ordered: list[str] = []
+    for mid in ["openrouter/free", (primary_model or "").strip(), *live_ids]:
+        if mid and mid not in ordered:
+            ordered.append(mid)
+    return ordered
 
 
 def _extract_json_object(raw: str) -> dict:
@@ -89,10 +121,7 @@ async def generate_documentary_script(
     live_models = await fetch_live_free_models()
     primary_model = (model or settings.openrouter.model or "openrouter/free").strip()
 
-    candidate_models: list[str] = []
-    for mid in [primary_model, "openrouter/free", *[m["id"] for m in live_models]]:
-        if mid and mid not in candidate_models:
-            candidate_models.append(mid)
+    candidate_models = build_candidate_models(primary_model, live_models)
 
     target_scene_count = scene_count or 4
     series_characters = characters or default_secret_billionaire_characters()
@@ -163,8 +192,9 @@ async def generate_documentary_script(
     }
 
     last_error = ""
+    failures: list[str] = []
     async with httpx.AsyncClient(timeout=60.0) as client:
-        for chosen_model in candidate_models[:6]:
+        for chosen_model in candidate_models[:12]:
             try:
                 resp = await client.post(
                     "https://openrouter.ai/api/v1/chat/completions",
@@ -218,11 +248,16 @@ async def generate_documentary_script(
                         f"Model {chosen_model} returned HTTP 429 rate limit.",
                         severity="warning",
                     )
-                    last_error = f"{chosen_model} -> HTTP 429"
+                    last_error = f"{chosen_model} -> HTTP 429 (rate limited)"
+                    failures.append(last_error)
+                    # Brief pause so a burst of 429s does not burn the list.
+                    await asyncio.sleep(3)
                     continue
 
                 if resp.status_code != 200:
-                    last_error = f"{chosen_model} -> HTTP {resp.status_code}: {resp.text[:250]}"
+                    detail = resp.text[:250].strip() or "(empty response body)"
+                    last_error = f"{chosen_model} -> HTTP {resp.status_code}: {detail}"
+                    failures.append(last_error)
                     continue
 
                 content = resp.json()["choices"][0]["message"]["content"]
@@ -280,12 +315,14 @@ async def generate_documentary_script(
                     last_error = (
                         f"{chosen_model} assigned an unknown or missing speaker id: {invalid_character}"
                     )
+                    failures.append(last_error)
                     continue
                 if not scenes or len(scenes) != target_scene_count:
                     last_error = (
                         f"{chosen_model} returned {len(scenes)} complete scenes"
                         f"; expected {target_scene_count}"
                     )
+                    failures.append(last_error)
                     continue
 
                 narration_text = " ".join(
@@ -299,12 +336,14 @@ async def generate_documentary_script(
                         f"{chosen_model} returned {narration_word_count} narration words; "
                         "expected 58-72 for a roughly 30-second video"
                     )
+                    failures.append(last_error)
                     continue
                 updated_continuity = str(parsed.get("continuity_summary") or "").strip()
                 if not updated_continuity or len(updated_continuity) > 1200:
                     last_error = (
                         f"{chosen_model} omitted the continuity summary or returned more than 1200 characters"
                     )
+                    failures.append(last_error)
                     continue
 
                 scenes_text = "\n\n".join(
@@ -327,5 +366,10 @@ async def generate_documentary_script(
                 raise
             except Exception as exc:
                 last_error = f"{chosen_model}: {exc}"
+                failures.append(last_error)
 
-    raise RuntimeError(f"OpenRouter script generation failed: {last_error}")
+    detail = " | ".join(failures[-4:]) if failures else (last_error or "no model responded")
+    raise RuntimeError(
+        f"OpenRouter script generation failed after trying {len(candidate_models[:12])} free models. "
+        f"Last errors: {detail}"
+    )

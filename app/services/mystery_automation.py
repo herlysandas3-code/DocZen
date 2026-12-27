@@ -15,7 +15,7 @@ import httpx
 from app.config import ASPECT_PRESETS, PROJECTS_DIR
 from app.models import Project, RenderSettings, Scene, SubtitleCue
 from app.services.image_gen import _normalize_image_aspect_sync, generate_cloudflare_image
-from app.services.openrouter_service import _extract_json_object, fetch_live_free_models
+from app.services.openrouter_service import _extract_json_object, build_candidate_models, fetch_live_free_models
 from app.services.social_poster import upload_to_facebook, upload_to_youtube
 from app.services.tts_service import generate_edge_tts
 from app.services.video_editor import RENDER_JOBS, RenderJobStatus, _render_project_sync
@@ -368,10 +368,7 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
 
     live_models = await fetch_live_free_models()
     primary_model = (settings.openrouter.model or "openrouter/free").strip()
-    candidate_models: list[str] = []
-    for mid in [primary_model, "openrouter/free", *[m["id"] for m in live_models]]:
-        if mid and mid not in candidate_models:
-            candidate_models.append(mid)
+    candidate_models = build_candidate_models(primary_model, live_models)
 
     system_prompt = (
         "You are an acclaimed documentary filmmaker and historical researcher. "
@@ -424,8 +421,9 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
     }
 
     last_error = ""
+    failures: list[str] = []
     async with httpx.AsyncClient(timeout=180.0) as client:
-        for chosen_model in candidate_models[:8]:
+        for chosen_model in candidate_models[:12]:
             try:
                 resp = await client.post(
                     "https://openrouter.ai/api/v1/chat/completions",
@@ -444,13 +442,22 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
                     raise RuntimeError("OpenRouter API key is invalid (HTTP 401).")
                 if resp.status_code == 402:
                     raise RuntimeError("OpenRouter credits exhausted (HTTP 402).")
+                if resp.status_code == 429:
+                    last_error = f"{chosen_model} -> HTTP 429 (rate limited)"
+                    failures.append(last_error)
+                    # Brief pause so a burst of 429s does not burn the list.
+                    await asyncio.sleep(3)
+                    continue
                 if resp.status_code != 200:
-                    last_error = f"{chosen_model} -> HTTP {resp.status_code}"
+                    detail = resp.text[:250].strip() or "(empty response body)"
+                    last_error = f"{chosen_model} -> HTTP {resp.status_code}: {detail}"
+                    failures.append(last_error)
                     continue
 
                 content = resp.json()["choices"][0]["message"]["content"]
                 if not content:
                     last_error = f"{chosen_model} returned empty content"
+                    failures.append(last_error)
                     continue
 
                 parsed = _extract_json_object(content)
@@ -478,6 +485,7 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
 
                 if len(scenes) < MIN_DOCUMENTARY_SCENES:
                     last_error = f"{chosen_model} returned only {len(scenes)} valid scenes (need at least {MIN_DOCUMENTARY_SCENES} for a full documentary)"
+                    failures.append(last_error)
                     continue
 
                 topic = str(parsed.get("topic") or seed_suggestion).strip()
@@ -500,8 +508,13 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
                 raise
             except Exception as exc:
                 last_error = f"{chosen_model}: {exc}"
+                failures.append(last_error)
 
-    raise RuntimeError(f"Could not generate documentary script via OpenRouter: {last_error}")
+    detail = " | ".join(failures[-4:]) if failures else (last_error or "no model responded")
+    raise RuntimeError(
+        f"Could not generate documentary script via OpenRouter after trying "
+        f"{len(candidate_models[:12])} free models. Last errors: {detail}"
+    )
 
 
 async def _run_one_cycle() -> None:
