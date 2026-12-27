@@ -16,7 +16,10 @@ from app.settings_store import load_settings
 
 FREE_OPENROUTER_MODELS = [
     {"id": "openrouter/free", "name": "OpenRouter Auto Free Router (Recommended)"},
-    {"id": "meta-llama/llama-3.3-70b-instruct:free", "name": "Llama 3.3 70B Instruct (Free)"},
+    {"id": "nvidia/nemotron-3.5-lightning:free", "name": "NVIDIA Nemotron 3.5 Lightning (Free)"},
+    {"id": "nvidia/nemotron-3.5-super-vl:free", "name": "NVIDIA Nemotron 3.5 Super VL (Free)"},
+    {"id": "particle-ai/particle-1:free", "name": "Particle AI Particle 1 (Free)"},
+    {"id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "name": "NVIDIA Nemotron 3 Nano Omni (Free)"},
 ]
 
 _CACHED_FREE_MODELS: list[dict] = []
@@ -43,7 +46,11 @@ async def fetch_live_free_models() -> list[dict]:
                         mid = str(m.get("id", ""))
                         pricing = m.get("pricing") or {}
                         is_zero = str(pricing.get("prompt", "")) == "0" and str(pricing.get("completion", "")) == "0"
-                        if mid and mid not in seen and (mid.endswith(":free") or is_zero):
+                        arch = m.get("architecture") or {}
+                        out_mods = arch.get("output_modalities") or []
+                        params = m.get("supported_parameters") or []
+                        is_text_chat = out_mods == ["text"] and "temperature" in params
+                        if mid and mid not in seen and is_text_chat and (mid.endswith(":free") or is_zero):
                             seen.add(mid)
                             live.append({"id": mid, "name": str(m.get("name") or mid)})
                     if len(live) > 1:
@@ -95,7 +102,8 @@ async def generate_documentary_script(
     primary_model = (model or settings.openrouter.model or "openrouter/free").strip()
 
     candidate_models: list[str] = []
-    for mid in [primary_model, "openrouter/free", *[m["id"] for m in live_models]]:
+    curated_ids = [m["id"] for m in FREE_OPENROUTER_MODELS]
+    for mid in [primary_model, *curated_ids, *[m["id"] for m in live_models]]:
         if mid and mid not in candidate_models:
             candidate_models.append(mid)
 

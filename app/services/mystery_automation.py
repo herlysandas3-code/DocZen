@@ -33,6 +33,16 @@ DEFAULT_ASPECT_RATIO = "16:9"
 MIN_DOCUMENTARY_SCENES = 6
 _AUTO_MOTIONS = ["zoom_in", "pan_left_right", "zoom_out", "pan_right_left", "pan_up_down"]
 
+# Free OpenRouter models that accept reasoning disabled and return text.
+# Tested: nemotron-3.5-lightning wrote an 8-scene script in about 20 seconds.
+MYSTERY_FREE_MODEL_FALLBACKS = [
+    "nvidia/nemotron-3.5-lightning:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "particle-ai/particle-1:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "openrouter/free",
+]
+
 MYSTERY_TOPICS = [
     "The Dyatlov Pass Incident (1959)",
     "The Mary Celeste Ghost Ship (1872)",
@@ -434,7 +444,7 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
 
     primary_model = (settings.openrouter.model or "openrouter/free").strip()
     candidate_models: list[str] = []
-    for mid in [primary_model, "openrouter/free"]:
+    for mid in [primary_model, *MYSTERY_FREE_MODEL_FALLBACKS]:
         if mid and mid not in candidate_models:
             candidate_models.append(mid)
 
@@ -541,7 +551,12 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
                 await asyncio.sleep(1)
                 continue
             if resp.status_code == 429:
-                last_error = f"{chosen_model} -> HTTP 429: rate limited"
+                if "free-models-per-day" in resp.text:
+                    raise RuntimeError(
+                        "OpenRouter free daily limit reached (50 requests per day on free accounts). "
+                        "Wait for the limit to reset or add credits to the OpenRouter account."
+                    )
+                last_error = f"{chosen_model} -> HTTP 429: {resp.text[:160]}"
                 attempt_errors.append(last_error)
                 await asyncio.sleep(5)
                 continue
