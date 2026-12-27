@@ -116,7 +116,9 @@ app.add_middleware(
 @app.middleware("http")
 async def optional_password_guard(request: Request, call_next):
     expected_pw = os.getenv("DOCZEN_PASSWORD", "").strip()
-    if expected_pw and request.url.path != "/api/health":
+    path = request.url.path
+    is_acme_challenge = path.startswith("/.well-known/acme-challenge/")
+    if expected_pw and path != "/api/health" and not is_acme_challenge:
         auth = request.headers.get("authorization", "")
         authorized = False
         if auth.lower().startswith("basic "):
@@ -137,6 +139,17 @@ async def optional_password_guard(request: Request, call_next):
 
 app.mount("/projects", StaticFiles(directory=str(PROJECTS_DIR)), name="projects")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/.well-known/acme-challenge/{token}", include_in_schema=False)
+async def serve_acme_challenge(token: str) -> Response:
+    """Serve Let's Encrypt HTTP-01 challenge files for certificate renewal."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+        raise HTTPException(status_code=404)
+    challenge_file = Path(__file__).resolve().parent.parent / ".well-known" / "acme-challenge" / token
+    if not challenge_file.is_file():
+        raise HTTPException(status_code=404)
+    return Response(content=challenge_file.read_text(encoding="utf-8"), media_type="text/plain")
 
 
 @app.get("/", include_in_schema=False)
