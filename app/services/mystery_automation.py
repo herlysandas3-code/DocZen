@@ -512,6 +512,7 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
                             ],
                             "temperature": 0.85,
                             "max_tokens": 4096,
+                            "reasoning": {"enabled": False},
                         },
                     )
                 net_error = None
@@ -548,7 +549,8 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
                 await asyncio.sleep(2)
                 continue
 
-            content = resp.json()["choices"][0]["message"]["content"]
+            _msg = resp.json()["choices"][0]["message"]
+            content = _msg.get("content") or _msg.get("reasoning") or ""
             if not content:
                 last_error = f"{chosen_model} returned empty content"
                 attempt_errors.append(last_error)

@@ -186,6 +186,7 @@ async def generate_documentary_script(
                                     {"role": "user", "content": user_prompt},
                                 ],
                                 "temperature": 0.7,
+                                "reasoning": {"enabled": False},
                             },
                         )
                         net_error = None
@@ -246,7 +247,8 @@ async def generate_documentary_script(
                     last_error = f"{chosen_model} -> HTTP {resp.status_code}: {resp.text[:250]}"
                     continue
 
-                content = resp.json()["choices"][0]["message"]["content"]
+                _msg = resp.json()["choices"][0]["message"]
+                content = _msg.get("content") or _msg.get("reasoning") or ""
                 parsed = _extract_json_object(content)
                 raw_scenes = parsed.get("scenes") or []
                 scenes = []
