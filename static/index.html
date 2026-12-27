@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Doczen — Mystery Documentary Automation</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'><rect width='36' height='36' rx='8' fill='%23e5a93c'/><text x='50%25' y='55%25' dominant-baseline='middle' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='20' fill='%230b0d12'>D</text></svg>" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <main class="page">
+    <section class="panel">
+      <div class="brand-mark">D</div>
+      <h1>Doczen</h1>
+      <p class="subtitle">
+        Full 16:9 real mystery documentary &rarr; auto script &rarr; images with Ken Burns &rarr; narration &rarr; auto edit &rarr; YouTube &amp; Facebook
+      </p>
+
+      <button id="toggleBtn" type="button" class="action-btn start" disabled>
+        Loading...
+      </button>
+
+      <div class="status-card">
+        <div class="status-row">
+          <span class="label">Status</span>
+          <span id="statusBadge" class="badge stopped">Stopped</span>
+        </div>
+        <div id="stepText" class="step-text">Idle</div>
+        <div id="topicRow" class="meta-text hidden"></div>
+        <div id="nextRunRow" class="meta-text hidden"></div>
+        <div id="errorBox" class="error-box hidden"></div>
+      </div>
+
+      <section id="historySection" class="history hidden">
+        <div class="history-title">Recent Runs</div>
+        <div id="historyList" class="history-list"></div>
+      </section>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
