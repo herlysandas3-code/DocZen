@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -16,9 +17,6 @@ from app.settings_store import load_settings
 FREE_OPENROUTER_MODELS = [
     {"id": "openrouter/free", "name": "OpenRouter Auto Free Router (Recommended)"},
     {"id": "meta-llama/llama-3.3-70b-instruct:free", "name": "Llama 3.3 70B Instruct (Free)"},
-    {"id": "deepseek/deepseek-r1-0528:free", "name": "DeepSeek R1 0528 (Free)"},
-    {"id": "qwen/qwen3-235b-a22b:free", "name": "Qwen 3 235B (Free)"},
-    {"id": "mistralai/mistral-small-3.1-24b-instruct:free", "name": "Mistral Small 3.1 24B (Free)"},
 ]
 
 _CACHED_FREE_MODELS: list[dict] = []
@@ -31,28 +29,35 @@ async def fetch_live_free_models() -> list[dict]:
     if _CACHED_FREE_MODELS and (now - _CACHE_TS) < 900:
         return _CACHED_FREE_MODELS
 
-    try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            resp = await client.get("https://openrouter.ai/api/v1/models")
-            if resp.status_code == 200:
-                raw_models = resp.json().get("data", [])
-                live: list[dict] = [
-                    {"id": "openrouter/free", "name": "OpenRouter Auto Free Router (Recommended)"}
-                ]
-                seen = {"openrouter/free"}
-                for m in raw_models:
-                    mid = str(m.get("id", ""))
-                    pricing = m.get("pricing") or {}
-                    is_zero = str(pricing.get("prompt", "")) == "0" and str(pricing.get("completion", "")) == "0"
-                    if mid and mid not in seen and (mid.endswith(":free") or is_zero):
-                        seen.add(mid)
-                        live.append({"id": mid, "name": str(m.get("name") or mid)})
-                if len(live) > 1:
-                    _CACHED_FREE_MODELS = live[:40]
-                    _CACHE_TS = now
-                    return _CACHED_FREE_MODELS
-    except Exception:
-        pass
+    for _attempt in range(3):
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.get("https://openrouter.ai/api/v1/models")
+                if resp.status_code == 200:
+                    raw_models = resp.json().get("data", [])
+                    live: list[dict] = [
+                        {"id": "openrouter/free", "name": "OpenRouter Auto Free Router (Recommended)"}
+                    ]
+                    seen = {"openrouter/free"}
+                    for m in raw_models:
+                        mid = str(m.get("id", ""))
+                        pricing = m.get("pricing") or {}
+                        is_zero = str(pricing.get("prompt", "")) == "0" and str(pricing.get("completion", "")) == "0"
+                        if mid and mid not in seen and (mid.endswith(":free") or is_zero):
+                            seen.add(mid)
+                            live.append({"id": mid, "name": str(m.get("name") or mid)})
+                    if len(live) > 1:
+                        _CACHED_FREE_MODELS = live[:40]
+                        _CACHE_TS = now
+                        return _CACHED_FREE_MODELS
+            break
+        except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError, httpx.WriteError, httpx.PoolTimeout):
+            if _attempt < 2:
+                await asyncio.sleep(3 * (_attempt + 1))
+                continue
+            break
+        except Exception:
+            break
 
     return FREE_OPENROUTER_MODELS
 
@@ -163,21 +168,37 @@ async def generate_documentary_script(
     }
 
     last_error = ""
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    request_timeout = httpx.Timeout(connect=30.0, read=120.0, write=60.0, pool=30.0)
+    async with httpx.AsyncClient(timeout=request_timeout) as client:
         for chosen_model in candidate_models[:6]:
             try:
-                resp = await client.post(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    headers=headers,
-                    json={
-                        "model": chosen_model,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        "temperature": 0.7,
-                    },
-                )
+                resp = None
+                net_error = None
+                for net_try in range(4):
+                    try:
+                        resp = await client.post(
+                            "https://openrouter.ai/api/v1/chat/completions",
+                            headers=headers,
+                            json={
+                                "model": chosen_model,
+                                "messages": [
+                                    {"role": "system", "content": system_prompt},
+                                    {"role": "user", "content": user_prompt},
+                                ],
+                                "temperature": 0.7,
+                            },
+                        )
+                        net_error = None
+                        break
+                    except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError, httpx.WriteError, httpx.PoolTimeout) as exc:
+                        net_error = exc
+                        if net_try < 3:
+                            await asyncio.sleep(4 * (net_try + 1))
+                            continue
+                        break
+                if net_error is not None:
+                    last_error = f"{chosen_model}: {type(net_error).__name__}: {net_error}"
+                    continue
 
                 rem_hdr = resp.headers.get("x-ratelimit-remaining")
                 if rem_hdr is not None:

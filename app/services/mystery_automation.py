@@ -25,9 +25,12 @@ from app.storage import project_dir, save_project
 AUTOMATION_STATE_PATH = PROJECTS_DIR / "automation_state.json"
 
 DEFAULT_INTERVAL_HOURS = 24
+HEARTBEAT_SECONDS = 10
+STALE_RUN_SECONDS = 90
+ERROR_RETRY_MINUTES = 10
 DEFAULT_VOICE = "en-AU-WilliamMultilingualNeural"
 DEFAULT_ASPECT_RATIO = "16:9"
-MIN_DOCUMENTARY_SCENES = 8
+MIN_DOCUMENTARY_SCENES = 6
 _AUTO_MOTIONS = ["zoom_in", "pan_left_right", "zoom_out", "pan_right_left", "pan_up_down"]
 
 MYSTERY_TOPICS = [
@@ -319,6 +322,9 @@ def _default_state() -> dict:
         "interval_hours": DEFAULT_INTERVAL_HOURS,
         "used_topics": [],
         "history": [],
+        "current_run_id": None,
+        "current_project_id": None,
+        "heartbeat_at": None,
     }
 
 
@@ -344,6 +350,66 @@ def save_automation_state(state: dict) -> dict:
 def _update_state(**kwargs) -> dict:
     state = load_automation_state()
     state.update(kwargs)
+    state["heartbeat_at"] = _now_iso()
+    return save_automation_state(state)
+
+
+async def _heartbeat_loop() -> None:
+    """Refresh the state heartbeat while a cycle runs, so a killed process is detected."""
+    while True:
+        await asyncio.sleep(HEARTBEAT_SECONDS)
+        try:
+            _update_state(heartbeat_at=_now_iso())
+        except Exception:
+            pass
+
+
+def _is_task_active() -> bool:
+    return _ACTIVE_TASK is not None and not _ACTIVE_TASK.done()
+
+
+def _recover_stale_run(state: dict | None = None) -> dict:
+    """Release a 'running' state left behind when the app process was stopped mid-run."""
+    state = state if state is not None else load_automation_state()
+    if state.get("status") != "running" or _is_task_active():
+        return state
+    last_sign = _parse_iso(state.get("heartbeat_at") or state.get("last_run_at"))
+    if last_sign is not None and (datetime.now(timezone.utc) - last_sign).total_seconds() < STALE_RUN_SECONDS:
+        return state
+
+    enabled = bool(state.get("enabled"))
+    run_id = state.get("current_run_id") or ""
+    error_msg = "Previous run stopped unexpectedly (server restart or idle timeout)."
+    history = list(state.get("history", []))
+    if not any(run_id and item.get("run_id") == run_id and item.get("status") == "failed" for item in history):
+        history.insert(
+            0,
+            {
+                "project_id": state.get("current_project_id") or "",
+                "topic": state.get("current_topic") or "Auto-selected mystery",
+                "title": state.get("current_title") or "Interrupted run",
+                "status": "failed",
+                "video_url": None,
+                "youtube_url": None,
+                "facebook_url": None,
+                "error": error_msg,
+                "created_at": _now_iso(),
+                "run_id": run_id,
+            },
+        )
+    now = datetime.now(timezone.utc)
+    state.update(
+        {
+            "status": "error" if enabled else "stopped",
+            "current_step": "Previous run was interrupted — retrying automatically..." if enabled else "Stopped",
+            "last_error": error_msg,
+            "next_run_at": now.isoformat() if enabled else None,
+            "history": history[:20],
+            "heartbeat_at": _now_iso(),
+            "current_run_id": None,
+            "current_project_id": None,
+        }
+    )
     return save_automation_state(state)
 
 
@@ -377,9 +443,9 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
         "You are an acclaimed documentary filmmaker and historical researcher. "
         "Pick ONE real, historically documented mysterious incident (unsolved disappearance, "
         "unexplained phenomenon, ghost ship, strange historical event, etc.). "
-        "Write a COMPLETE, FULL-LENGTH, deeply engaging documentary script covering the entire story "
-        "from beginning to end — take however many scenes and narration length the story genuinely needs "
-        "to be told thoroughly (do NOT compress it into a 30-second short). "
+        "Write a complete, engaging documentary script covering the whole story "
+        "from beginning to end, with a moderate number of scenes. "
+        "Keep narration concise but informative. "
         "Return ONLY valid JSON with no markdown fences, no commentary, and no thinking tags.\n"
         "JSON schema:\n"
         "{\n"
@@ -391,7 +457,7 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
         "    {\n"
         '      "title": "Short chapter or scene heading",\n'
         '      "lower_third": "Optional concise on-screen chapter/date label (e.g. DECEMBER 1900 • EILEAN MOR) or empty string",\n'
-        '      "narration": "Rich spoken documentary narration (45-85 words per scene, natural storytelling voice, no speaker labels)",\n'
+        '      "narration": "Spoken documentary narration (35-60 words per scene, natural storytelling voice, no speaker labels)",\n'
         '      "image_prompt": "photorealistic widescreen 16:9 cinematic documentary shot with subject, setting, period detail, moody lighting, composition; no text, logos, or watermarks",\n'
         '      "motion": "zoom_in | pan_left_right | zoom_out | pan_right_left | pan_up_down"\n'
         "    }\n"
@@ -402,17 +468,17 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
         "the people involved, chronological timeline of events, discoveries & physical evidence, "
         "official investigations, witness accounts, leading scientific/historical theories, "
         "and a haunting reflective conclusion.\n"
-        "- Use as many scenes as the full documentary needs (typically 12 to 20 scenes, minimum 8).\n"
+"- Use 8 to 12 scenes for a full documentary (minimum 6).\n"
         "- Be factually grounded and respectful of the real event. Never invent fake statistics or add calls to action.\n"
         "- Every image_prompt must describe a DISTINCT widescreen 16:9 visual shot matching its narration, "
         "with NO readable text, signs, captions, or logos."
     )
 
     user_prompt = (
-        f"Choose a random REAL historical mysterious incident and write a COMPLETE, FULL-LENGTH 16:9 documentary script.\n"
+        f"Choose a random REAL historical mysterious incident and write a complete 16:9 documentary script.\n"
         f"Do NOT repeat any of these already-used topics: {avoid_list}.\n"
         f"You may pick any documented real mystery from world history (for example: {seed_suggestion}, or another compelling real mystery).\n"
-        "Tell the entire incident thoroughly with whatever length and scene count it needs — no 30-second shortcuts.\n"
+        "Tell the incident clearly across 8 to 12 scenes. Keep narration concise.\n"
         "Return valid JSON only."
     )
 
@@ -424,84 +490,125 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
     }
 
     last_error = ""
-    async with httpx.AsyncClient(timeout=180.0) as client:
-        for chosen_model in candidate_models[:8]:
+    attempt_errors: list[str] = []
+    max_attempts = min(6, len(candidate_models))
+    request_timeout = httpx.Timeout(connect=30.0, read=300.0, write=60.0, pool=30.0)
+    for attempt, chosen_model in enumerate(candidate_models[:max_attempts], start=1):
+        _update_state(current_step=f"Writing documentary script with {chosen_model} (try {attempt}/{max_attempts})...")
+        # Transient network errors get retries on the same model before moving on.
+        resp = None
+        net_error: Exception | None = None
+        for net_try in range(5):
             try:
-                resp = await client.post(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    headers=headers,
-                    json={
-                        "model": chosen_model,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        "temperature": 0.85,
-                        "max_tokens": 8192,
-                    },
-                )
-                if resp.status_code == 401:
-                    raise RuntimeError("OpenRouter API key is invalid (HTTP 401).")
-                if resp.status_code == 402:
-                    raise RuntimeError("OpenRouter credits exhausted (HTTP 402).")
-                if resp.status_code != 200:
-                    last_error = f"{chosen_model} -> HTTP {resp.status_code}"
-                    continue
-
-                content = resp.json()["choices"][0]["message"]["content"]
-                if not content:
-                    last_error = f"{chosen_model} returned empty content"
-                    continue
-
-                parsed = _extract_json_object(content)
-                raw_scenes = parsed.get("scenes") or []
-                scenes: list[dict] = []
-                for idx, sc in enumerate(raw_scenes):
-                    if not isinstance(sc, dict):
-                        continue
-                    narration = re.sub(r"\s+", " ", str(sc.get("narration") or "")).strip()
-                    image_prompt = re.sub(r"\s+", " ", str(sc.get("image_prompt") or "")).strip()
-                    if not narration or not image_prompt:
-                        continue
-                    motion = str(sc.get("motion") or "").strip()
-                    if motion not in _AUTO_MOTIONS:
-                        motion = _AUTO_MOTIONS[idx % len(_AUTO_MOTIONS)]
-                    scenes.append(
-                        {
-                            "title": str(sc.get("title") or f"Chapter {idx + 1}").strip()[:80],
-                            "lower_third": str(sc.get("lower_third") or "").strip()[:60],
-                            "narration": narration,
-                            "image_prompt": image_prompt,
-                            "motion": motion,
-                        }
+                async with httpx.AsyncClient(timeout=request_timeout) as client:
+                    resp = await client.post(
+                        "https://openrouter.ai/api/v1/chat/completions",
+                        headers=headers,
+                        json={
+                            "model": chosen_model,
+                            "messages": [
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": user_prompt},
+                            ],
+                            "temperature": 0.85,
+                            "max_tokens": 4096,
+                        },
                     )
-
-                if len(scenes) < MIN_DOCUMENTARY_SCENES:
-                    last_error = f"{chosen_model} returned only {len(scenes)} valid scenes (need at least {MIN_DOCUMENTARY_SCENES} for a full documentary)"
+                net_error = None
+                break
+            except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError, httpx.WriteError, httpx.PoolTimeout) as exc:
+                net_error = exc
+                if net_try < 4:
+                    await asyncio.sleep(5 * (net_try + 1))
                     continue
+                break
+        if net_error is not None:
+            last_error = f"{chosen_model}: {type(net_error).__name__}: {net_error}"
+            attempt_errors.append(last_error)
+            await asyncio.sleep(3)
+            continue
+        try:
+            if resp.status_code == 401:
+                raise RuntimeError("OpenRouter API key is invalid (HTTP 401).")
+            if resp.status_code == 402:
+                raise RuntimeError("OpenRouter credits exhausted (HTTP 402).")
+            if resp.status_code == 404:
+                last_error = f"{chosen_model} -> HTTP 404: model unavailable"
+                attempt_errors.append(last_error)
+                await asyncio.sleep(1)
+                continue
+            if resp.status_code == 429:
+                last_error = f"{chosen_model} -> HTTP 429: rate limited"
+                attempt_errors.append(last_error)
+                await asyncio.sleep(5)
+                continue
+            if resp.status_code != 200:
+                last_error = f"{chosen_model} -> HTTP {resp.status_code}: {resp.text[:180]}"
+                attempt_errors.append(last_error)
+                await asyncio.sleep(2)
+                continue
 
-                topic = str(parsed.get("topic") or seed_suggestion).strip()
-                title = str(parsed.get("title") or topic).strip()[:100]
-                description = str(parsed.get("description") or f"The unsolved mystery of {topic}. #mystery #documentary #unsolved").strip()
-                raw_tags = parsed.get("tags") or ["mystery", "documentary", "unsolved", "history"]
-                tags = [str(t).strip() for t in raw_tags if str(t).strip()][:12]
+            content = resp.json()["choices"][0]["message"]["content"]
+            if not content:
+                last_error = f"{chosen_model} returned empty content"
+                attempt_errors.append(last_error)
+                await asyncio.sleep(2)
+                continue
 
-                return {
-                    "topic": topic,
-                    "title": title,
-                    "description": description,
-                    "tags": tags,
-                    "scenes": scenes,
-                    "model_used": chosen_model,
-                }
-            except RuntimeError:
-                raise
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                last_error = f"{chosen_model}: {exc}"
+            parsed = _extract_json_object(content)
+            raw_scenes = parsed.get("scenes") or []
+            scenes: list[dict] = []
+            for idx, sc in enumerate(raw_scenes):
+                if not isinstance(sc, dict):
+                    continue
+                narration = re.sub(r"\s+", " ", str(sc.get("narration") or "")).strip()
+                image_prompt = re.sub(r"\s+", " ", str(sc.get("image_prompt") or "")).strip()
+                if not narration or not image_prompt:
+                    continue
+                motion = str(sc.get("motion") or "").strip()
+                if motion not in _AUTO_MOTIONS:
+                    motion = _AUTO_MOTIONS[idx % len(_AUTO_MOTIONS)]
+                scenes.append(
+                    {
+                        "title": str(sc.get("title") or f"Chapter {idx + 1}").strip()[:80],
+                        "lower_third": str(sc.get("lower_third") or "").strip()[:60],
+                        "narration": narration,
+                        "image_prompt": image_prompt,
+                        "motion": motion,
+                    }
+                )
 
-    raise RuntimeError(f"Could not generate documentary script via OpenRouter: {last_error}")
+            if len(scenes) < MIN_DOCUMENTARY_SCENES:
+                last_error = f"{chosen_model} returned only {len(scenes)} valid scenes (need at least {MIN_DOCUMENTARY_SCENES} for a full documentary)"
+                attempt_errors.append(last_error)
+                await asyncio.sleep(2)
+                continue
+
+            topic = str(parsed.get("topic") or seed_suggestion).strip()
+            title = str(parsed.get("title") or topic).strip()[:100]
+            description = str(parsed.get("description") or f"The unsolved mystery of {topic}. #mystery #documentary #unsolved").strip()
+            raw_tags = parsed.get("tags") or ["mystery", "documentary", "unsolved", "history"]
+            tags = [str(t).strip() for t in raw_tags if str(t).strip()][:12]
+
+            return {
+                "topic": topic,
+                "title": title,
+                "description": description,
+                "tags": tags,
+                "scenes": scenes,
+                "model_used": chosen_model,
+            }
+        except RuntimeError:
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            last_error = f"{chosen_model}: {type(exc).__name__}: {exc}"
+            attempt_errors.append(last_error)
+            await asyncio.sleep(2)
+
+    detail = " | ".join(attempt_errors) or last_error
+    raise RuntimeError(f"Could not generate documentary script via OpenRouter: {detail}")
 
 
 async def _run_one_cycle() -> None:
@@ -512,6 +619,7 @@ async def _run_one_cycle() -> None:
 
     pid = f"mystery-{uuid.uuid4().hex[:8]}"
     job_id = f"job-{uuid.uuid4().hex[:8]}"
+    run_id = uuid.uuid4().hex
     topic = ""
     title = ""
     video_url = None
@@ -524,9 +632,13 @@ async def _run_one_cycle() -> None:
         current_step="Picking random real mysterious incident & writing script...",
         current_topic="",
         current_title="",
+        current_project_id=pid,
+        current_run_id=run_id,
         last_run_at=_now_iso(),
         last_error=None,
+        next_run_at=None,
     )
+    heartbeat_task = asyncio.create_task(_heartbeat_loop())
 
     try:
         # 1. Auto-pick random real mysterious incident & auto-generate script
@@ -713,6 +825,7 @@ async def _run_one_cycle() -> None:
                 "facebook_url": fb_url,
                 "error": "; ".join(errors) if errors else None,
                 "created_at": _now_iso(),
+                "run_id": run_id,
             },
         )
 
@@ -736,6 +849,8 @@ async def _run_one_cycle() -> None:
             next_run_at=next_run,
             used_topics=used_topics[-200:],
             history=history[:20],
+            current_run_id=None,
+            current_project_id=None,
         )
 
     except asyncio.CancelledError:
@@ -743,6 +858,8 @@ async def _run_one_cycle() -> None:
             status="stopped",
             current_step="Stopped",
             next_run_at=None,
+            current_run_id=None,
+            current_project_id=None,
         )
         raise
     except Exception as exc:
@@ -760,27 +877,55 @@ async def _run_one_cycle() -> None:
                 "facebook_url": fb_url,
                 "error": str(exc),
                 "created_at": _now_iso(),
+                "run_id": run_id,
             },
         )
+        enabled = bool(fresh.get("enabled"))
         next_run = (
-            (datetime.now(timezone.utc) + timedelta(hours=fresh.get("interval_hours", DEFAULT_INTERVAL_HOURS))).isoformat()
-            if fresh.get("enabled")
+            (datetime.now(timezone.utc) + timedelta(minutes=ERROR_RETRY_MINUTES)).isoformat()
+            if enabled
             else None
         )
         _update_state(
-            status="error" if fresh.get("enabled") else "stopped",
-            current_step="Stopped due to error" if not fresh.get("enabled") else "Error on last run",
+            status="error" if enabled else "stopped",
+            current_step=(
+                f"Error on last run — retrying in {ERROR_RETRY_MINUTES} minutes."
+                if enabled
+                else "Stopped due to error"
+            ),
             last_error=str(exc),
             next_run_at=next_run,
             history=history[:20],
+            current_run_id=None,
+            current_project_id=None,
         )
+    finally:
+        heartbeat_task.cancel()
+        try:
+            await heartbeat_task
+        except (asyncio.CancelledError, Exception):
+            pass
 
 
 def _trigger_cycle_if_idle() -> None:
     global _ACTIVE_TASK
-    if _ACTIVE_TASK is not None and not _ACTIVE_TASK.done():
+    if _is_task_active():
         return
     _ACTIVE_TASK = asyncio.create_task(_run_one_cycle())
+
+
+def _trigger_due_cycle_if_possible(state: dict) -> None:
+    """Start the due cycle when an event loop is running (API request or background loop)."""
+    if _is_task_active() or not state.get("enabled"):
+        return
+    due = _parse_iso(state.get("next_run_at"))
+    if due is None or due > datetime.now(timezone.utc):
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _trigger_cycle_if_idle()
 
 
 async def start_automation() -> dict:
@@ -816,8 +961,11 @@ async def stop_automation() -> dict:
 
 
 def get_automation_status() -> dict:
-    state = load_automation_state()
-    state["is_running_now"] = bool(_ACTIVE_TASK is not None and not _ACTIVE_TASK.done())
+    state = _recover_stale_run()
+    active = _is_task_active()
+    state["is_running_now"] = active
+    if not active:
+        _trigger_due_cycle_if_possible(state)
     return state
 
 
@@ -825,11 +973,8 @@ async def automation_loop() -> None:
     """Background loop that triggers the next mystery documentary when enabled & due."""
     while True:
         try:
-            state = load_automation_state()
-            if state.get("enabled") and (_ACTIVE_TASK is None or _ACTIVE_TASK.done()):
-                due = _parse_iso(state.get("next_run_at"))
-                if due is not None and due <= datetime.now(timezone.utc):
-                    _trigger_cycle_if_idle()
+            state = _recover_stale_run()
+            _trigger_due_cycle_if_possible(state)
         except Exception:
             pass
-        await asyncio.sleep(30)
+        await asyncio.sleep(15)

@@ -173,7 +173,8 @@ async def health() -> dict:
 
 
 @app.get("/api/automation/status")
-async def api_automation_status() -> dict:
+async def api_automation_status(response: Response) -> dict:
+    response.headers["Cache-Control"] = "no-store"
     return get_automation_status()
 
 

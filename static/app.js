@@ -109,7 +109,7 @@ function renderStatus(data) {
 
 async function fetchStatus() {
   try {
-    const resp = await fetch("/api/automation/status");
+    const resp = await fetch("/api/automation/status", { cache: "no-store" });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     renderStatus(data);
@@ -128,7 +128,7 @@ toggleBtn.addEventListener("click", async () => {
   const endpoint = isEnabled ? "/api/automation/stop" : "/api/automation/start";
   toggleBtn.textContent = isEnabled ? "Stopping..." : "Starting...";
   try {
-    const resp = await fetch(endpoint, { method: "POST" });
+    const resp = await fetch(endpoint, { method: "POST", cache: "no-store" });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     isBusy = false;
@@ -187,7 +187,7 @@ function showSettingsMsg(text, kind) {
 
 async function loadSettings() {
   try {
-    const resp = await fetch("/api/settings");
+    const resp = await fetch("/api/settings", { cache: "no-store" });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     renderSettings(await resp.json());
   } catch (err) {
@@ -254,6 +254,7 @@ settingsForm.addEventListener("submit", async (event) => {
   try {
     const resp = await fetch("/api/settings", {
       method: "PUT",
+      cache: "no-store",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(buildSettingsPayload()),
     });
