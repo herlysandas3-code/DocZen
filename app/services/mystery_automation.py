@@ -28,6 +28,40 @@ DEFAULT_INTERVAL_HOURS = 24
 HEARTBEAT_SECONDS = 10
 STALE_RUN_SECONDS = 90
 ERROR_RETRY_MINUTES = 10
+class DailyFreeLimitError(RuntimeError):
+    """OpenRouter free daily request limit is used up for this account."""
+
+    def __init__(self, message: str, reset_at: datetime) -> None:
+        super().__init__(message)
+        self.reset_at = reset_at
+
+
+def _openrouter_daily_reset(resp: httpx.Response) -> datetime:
+    """Return the time when the OpenRouter free daily limit resets (UTC)."""
+    now = datetime.now(timezone.utc)
+    raw = resp.headers.get("x-ratelimit-reset")
+    if raw:
+        try:
+            value = float(raw)
+            if value > 1e12:
+                value /= 1000.0
+            reset = datetime.fromtimestamp(value, tz=timezone.utc)
+            if reset > now:
+                return reset
+        except (ValueError, OverflowError, OSError):
+            pass
+    retry_after = resp.headers.get("retry-after")
+    if retry_after:
+        try:
+            reset = now + timedelta(seconds=max(0, int(float(retry_after))))
+            if reset > now:
+                return reset
+        except (ValueError, OverflowError):
+            pass
+    midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight
+
+
 DEFAULT_VOICE = "en-AU-WilliamMultilingualNeural"
 DEFAULT_ASPECT_RATIO = "16:9"
 MIN_DOCUMENTARY_SCENES = 6
@@ -552,9 +586,13 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
                 continue
             if resp.status_code == 429:
                 if "free-models-per-day" in resp.text:
-                    raise RuntimeError(
+                    reset_at = _openrouter_daily_reset(resp)
+                    raise DailyFreeLimitError(
                         "OpenRouter free daily limit reached (50 requests per day on free accounts). "
-                        "Wait for the limit to reset or add credits to the OpenRouter account."
+                        f"Auto-pilot will continue automatically after the limit resets at "
+                        f"{reset_at.strftime('%Y-%m-%d %H:%M UTC')}. "
+                        "Add credits to the OpenRouter account to skip this wait.",
+                        reset_at,
                     )
                 last_error = f"{chosen_model} -> HTTP 429: {resp.text[:160]}"
                 attempt_errors.append(last_error)
@@ -900,6 +938,22 @@ async def _run_one_cycle() -> None:
             },
         )
         enabled = bool(fresh.get("enabled"))
+        if isinstance(exc, DailyFreeLimitError) and enabled:
+            # Do not retry every 10 minutes while the daily free limit is used up.
+            next_run = (exc.reset_at + timedelta(seconds=60)).isoformat()
+            _update_state(
+                status="waiting",
+                current_step=(
+                    f"Daily free limit reached — auto-pilot will resume automatically at "
+                    f"{exc.reset_at.strftime('%Y-%m-%d %H:%M UTC')}."
+                ),
+                last_error=str(exc),
+                next_run_at=next_run,
+                history=history[:20],
+                current_run_id=None,
+                current_project_id=None,
+            )
+            return
         next_run = (
             (datetime.now(timezone.utc) + timedelta(minutes=ERROR_RETRY_MINUTES)).isoformat()
             if enabled
