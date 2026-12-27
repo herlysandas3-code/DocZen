@@ -143,3 +143,130 @@ toggleBtn.addEventListener("click", async () => {
 
 fetchStatus();
 setInterval(fetchStatus, 2500);
+
+// ---------------- API Settings ----------------
+const settingsToggle = document.getElementById("settingsToggle");
+const settingsPanel = document.getElementById("settingsPanel");
+const settingsForm = document.getElementById("settingsForm");
+const saveSettingsBtn = document.getElementById("saveSettingsBtn");
+const settingsMsg = document.getElementById("settingsMsg");
+
+let settingsState = null;
+
+function setSecretField(inputId, hasValue, masked) {
+  const input = document.getElementById(inputId);
+  input.value = "";
+  input.placeholder = hasValue
+    ? `Saved (${masked || "set"}) - leave blank to keep`
+    : "Not set - paste value here";
+}
+
+function renderSettings(s) {
+  settingsState = s;
+  document.getElementById("openrouterModel").value = s.openrouter.model || "";
+  setSecretField("openrouterApiKey", Boolean(s.openrouter.has_key), s.openrouter.api_key_masked);
+
+  document.getElementById("cfAccountId").value = s.image_generation.account_id || "";
+  document.getElementById("cfModel").value = s.image_generation.model;
+  setSecretField("cfApiToken", Boolean(s.image_generation.has_api_token), s.image_generation.api_token_masked);
+
+  document.getElementById("fbAppId").value = s.facebook.app_id || "";
+  document.getElementById("fbPageId").value = s.facebook.page_id || "";
+  setSecretField("fbAppSecret", Boolean(s.facebook.has_app_secret), s.facebook.app_secret_masked);
+  setSecretField("fbPageToken", Boolean(s.facebook.has_token), s.facebook.page_access_token_masked);
+
+  setSecretField("ytClientId", Boolean(s.youtube.client_id_masked), s.youtube.client_id_masked);
+  setSecretField("ytClientSecret", Boolean(s.youtube.client_secret_masked), s.youtube.client_secret_masked);
+  setSecretField("ytRefreshToken", Boolean(s.youtube.refresh_token_masked), s.youtube.refresh_token_masked);
+}
+
+function showSettingsMsg(text, kind) {
+  settingsMsg.textContent = text;
+  settingsMsg.className = `settings-msg ${kind || ""}`;
+}
+
+async function loadSettings() {
+  try {
+    const resp = await fetch("/api/settings");
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    renderSettings(await resp.json());
+  } catch (err) {
+    showSettingsMsg(`Could not load settings: ${err.message || err}`, "error");
+    settingsMsg.classList.remove("hidden");
+  }
+}
+
+function secretValue(inputId, hadValue) {
+  const value = document.getElementById(inputId).value.trim();
+  if (value) return value;
+  return hadValue ? "__KEEP__" : "";
+}
+
+function buildSettingsPayload() {
+  const s = settingsState;
+  return {
+    openrouter: {
+      api_key: secretValue("openrouterApiKey", Boolean(s.openrouter.has_key)),
+      model: document.getElementById("openrouterModel").value.trim() || "openrouter/free",
+      low_credit_threshold_usd: s.openrouter.low_credit_threshold_usd ?? 1.0,
+      low_rate_limit_threshold: s.openrouter.low_rate_limit_threshold ?? 5,
+    },
+    facebook: {
+      app_id: document.getElementById("fbAppId").value.trim(),
+      app_secret: secretValue("fbAppSecret", Boolean(s.facebook.has_app_secret)),
+      page_id: document.getElementById("fbPageId").value.trim(),
+      page_access_token: secretValue("fbPageToken", Boolean(s.facebook.has_token)),
+      default_privacy: s.facebook.default_privacy || "EVERYONE",
+    },
+    youtube: {
+      client_id: secretValue("ytClientId", Boolean(s.youtube.client_id_masked)),
+      client_secret: secretValue("ytClientSecret", Boolean(s.youtube.client_secret_masked)),
+      refresh_token: secretValue("ytRefreshToken", Boolean(s.youtube.refresh_token_masked)),
+      default_privacy: s.youtube.default_privacy || "public",
+      category_id: s.youtube.category_id || "27",
+    },
+    image_generation: {
+      account_id: document.getElementById("cfAccountId").value.trim(),
+      api_token: secretValue("cfApiToken", Boolean(s.image_generation.has_api_token)),
+      model: document.getElementById("cfModel").value,
+    },
+  };
+}
+
+settingsToggle.addEventListener("click", async () => {
+  const open = settingsPanel.classList.toggle("hidden") === false;
+  settingsToggle.setAttribute("aria-expanded", String(open));
+  settingsToggle.textContent = open ? "Hide API Settings" : "API Settings";
+  if (open && !settingsState) {
+    await loadSettings();
+  }
+});
+
+settingsForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!settingsState) {
+    await loadSettings();
+    if (!settingsState) return;
+  }
+  saveSettingsBtn.disabled = true;
+  showSettingsMsg("Saving...", "");
+  settingsMsg.classList.remove("hidden");
+  try {
+    const resp = await fetch("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(buildSettingsPayload()),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || data);
+      throw new Error(detail || `HTTP ${resp.status}`);
+    }
+    renderSettings(data);
+    showSettingsMsg("Saved.", "ok");
+  } catch (err) {
+    showSettingsMsg(`Could not save: ${err.message || err}`, "error");
+  } finally {
+    saveSettingsBtn.disabled = false;
+  }
+});

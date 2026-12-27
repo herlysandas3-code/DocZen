@@ -35,6 +35,78 @@
         <div class="history-title">Recent Runs</div>
         <div id="historyList" class="history-list"></div>
       </section>
+
+      <button id="settingsToggle" type="button" class="settings-toggle" aria-expanded="false" aria-controls="settingsPanel">
+        API Settings
+      </button>
+
+      <section id="settingsPanel" class="settings-panel hidden">
+        <form id="settingsForm" autocomplete="off">
+          <h2 class="settings-heading">OpenRouter (script &amp; text)</h2>
+          <label class="field">
+            <span>API key</span>
+            <input id="openrouterApiKey" type="password" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>Model</span>
+            <input id="openrouterModel" type="text" placeholder="openrouter/free" spellcheck="false" />
+          </label>
+
+          <h2 class="settings-heading">Cloudflare Workers AI (images)</h2>
+          <label class="field">
+            <span>Account ID</span>
+            <input id="cfAccountId" type="text" placeholder="32-character account ID" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>API token</span>
+            <input id="cfApiToken" type="password" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>Image model</span>
+            <select id="cfModel">
+              <option value="@cf/black-forest-labs/flux-2-klein-9b">FLUX.2 Klein 9B (default)</option>
+              <option value="@cf/black-forest-labs/flux-2-klein-4b">FLUX.2 Klein 4B</option>
+            </select>
+          </label>
+
+          <h2 class="settings-heading">Facebook</h2>
+          <label class="field">
+            <span>App ID</span>
+            <input id="fbAppId" type="text" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>App secret</span>
+            <input id="fbAppSecret" type="password" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>Page ID</span>
+            <input id="fbPageId" type="text" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>Page access token</span>
+            <input id="fbPageToken" type="password" autocomplete="off" spellcheck="false" />
+          </label>
+
+          <h2 class="settings-heading">YouTube</h2>
+          <label class="field">
+            <span>Client ID</span>
+            <input id="ytClientId" type="password" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>Client secret</span>
+            <input id="ytClientSecret" type="password" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>Refresh token</span>
+            <input id="ytRefreshToken" type="password" autocomplete="off" spellcheck="false" />
+          </label>
+
+          <div class="settings-actions">
+            <button id="saveSettingsBtn" type="submit" class="save-btn">Save credentials</button>
+            <div id="settingsMsg" class="settings-msg hidden"></div>
+          </div>
+        </form>
+      </section>
     </section>
   </main>
 
