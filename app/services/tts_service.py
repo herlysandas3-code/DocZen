@@ -8,8 +8,9 @@ import time
 import uuid
 from pathlib import Path
 
+import aiohttp
 import edge_tts
-from edge_tts.exceptions import ConnectionClosedBeforeAudio
+from edge_tts.exceptions import ConnectionClosedBeforeAudio, IncompleteAudio
 
 from app.config import CURATED_DOCUMENTARY_VOICES, resolve_binary
 from app.models import SubtitleCue
@@ -140,37 +141,60 @@ async def generate_edge_tts(
     partial_audio_path = assets_dir / f"{base_name}.part.mp3"
 
     async with _TTS_GENERATION_LOCK:
-        for attempt in range(2):
-            communicate = edge_tts.Communicate(
-                clean_text,
-                voice=voice,
-                rate=rate,
-                pitch=pitch,
-                boundary="SentenceBoundary",
-                max_retries=3,
-                retry_delay=2.0,
-            )
-            submaker = edge_tts.SubMaker()
-            try:
-                with partial_audio_path.open("wb") as audio_file:
-                    async for chunk in communicate.stream():
-                        if chunk["type"] == "audio":
-                            audio_file.write(chunk["data"])
-                        elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
-                            submaker.feed(chunk)
-                partial_audio_path.replace(audio_path)
+        # Transient network/service errors (closed websocket, reset transport,
+        # timeouts) are retried a few times before giving up. If one voice keeps
+        # failing, try a few other curated voices as a fallback.
+        _TRANSIENT_TTS_ERRORS = (
+            ConnectionClosedBeforeAudio,
+            IncompleteAudio,
+            aiohttp.ClientError,
+            asyncio.TimeoutError,
+            OSError,
+        )
+        fallback_voices = [v["id"] for v in CURATED_DOCUMENTARY_VOICES if v["id"] != voice]
+        voices_to_try = [voice] + fallback_voices[:3]
+        last_exc: Exception | None = None
+        succeeded = False
+        for v in voices_to_try:
+            for attempt in range(3):
+                communicate = edge_tts.Communicate(
+                    clean_text,
+                    voice=v,
+                    rate=rate,
+                    pitch=pitch,
+                    boundary="SentenceBoundary",
+                    max_retries=5,
+                    retry_delay=2.0,
+                    connect_timeout=30,
+                    receive_timeout=180,
+                )
+                submaker = edge_tts.SubMaker()
+                try:
+                    with partial_audio_path.open("wb") as audio_file:
+                        async for chunk in communicate.stream():
+                            if chunk["type"] == "audio":
+                                audio_file.write(chunk["data"])
+                            elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
+                                submaker.feed(chunk)
+                    partial_audio_path.replace(audio_path)
+                    succeeded = True
+                    break
+                except _TRANSIENT_TTS_ERRORS as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        await asyncio.sleep(_TTS_TRANSIENT_RETRY_DELAY_SECONDS)
+                finally:
+                    if partial_audio_path.exists():
+                        partial_audio_path.unlink()
+            if succeeded:
                 break
-            except ConnectionClosedBeforeAudio as exc:
-                if attempt == 1:
-                    raise RuntimeError(
-                        f"Edge TTS repeatedly closed the connection before audio for "
-                        f"voice '{voice}'. Try again later or select another voice "
-                        f"or network. Details: {exc}"
-                    ) from exc
-                await asyncio.sleep(_TTS_TRANSIENT_RETRY_DELAY_SECONDS)
-            finally:
-                if partial_audio_path.exists():
-                    partial_audio_path.unlink()
+
+        if not succeeded:
+            raise RuntimeError(
+                f"Edge TTS repeatedly closed the connection before audio for "
+                f"voice '{voice}'. Try again later or select another voice "
+                f"or network. Details: {last_exc}"
+            ) from last_exc
 
     duration = await asyncio.to_thread(probe_audio_duration, audio_path)
     if duration <= 0.0:

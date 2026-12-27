@@ -15,7 +15,7 @@ import httpx
 from app.config import ASPECT_PRESETS, PROJECTS_DIR
 from app.models import Project, RenderSettings, Scene, SubtitleCue
 from app.services.image_gen import _normalize_image_aspect_sync, generate_cloudflare_image
-from app.services.openrouter_service import _extract_json_object, fetch_live_free_models
+from app.services.openrouter_service import _extract_json_object
 from app.services.social_poster import upload_to_facebook, upload_to_youtube
 from app.services.tts_service import generate_edge_tts
 from app.services.video_editor import RENDER_JOBS, RenderJobStatus, _render_project_sync
@@ -432,10 +432,9 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
     avoid_list = ", ".join(used[-25:]) if used else "none"
     seed_suggestion = _pick_fallback_topic(used)
 
-    live_models = await fetch_live_free_models()
     primary_model = (settings.openrouter.model or "openrouter/free").strip()
     candidate_models: list[str] = []
-    for mid in [primary_model, "openrouter/free", *[m["id"] for m in live_models]]:
+    for mid in [primary_model, "openrouter/free"]:
         if mid and mid not in candidate_models:
             candidate_models.append(mid)
 
@@ -492,34 +491,37 @@ async def generate_mystery_script(used_topics: list[str] | None = None) -> dict:
     last_error = ""
     attempt_errors: list[str] = []
     max_attempts = min(6, len(candidate_models))
-    request_timeout = httpx.Timeout(connect=30.0, read=300.0, write=60.0, pool=30.0)
+    request_timeout = httpx.Timeout(connect=30.0, read=90.0, write=60.0, pool=30.0)
     for attempt, chosen_model in enumerate(candidate_models[:max_attempts], start=1):
         _update_state(current_step=f"Writing documentary script with {chosen_model} (try {attempt}/{max_attempts})...")
         # Transient network errors get retries on the same model before moving on.
         resp = None
         net_error: Exception | None = None
-        for net_try in range(5):
+        for net_try in range(2):
             try:
                 async with httpx.AsyncClient(timeout=request_timeout) as client:
-                    resp = await client.post(
-                        "https://openrouter.ai/api/v1/chat/completions",
-                        headers=headers,
-                        json={
-                            "model": chosen_model,
-                            "messages": [
-                                {"role": "system", "content": system_prompt},
-                                {"role": "user", "content": user_prompt},
-                            ],
-                            "temperature": 0.85,
-                            "max_tokens": 4096,
-                            "reasoning": {"enabled": False},
-                        },
+                    resp = await asyncio.wait_for(
+                        client.post(
+                            "https://openrouter.ai/api/v1/chat/completions",
+                            headers=headers,
+                            json={
+                                "model": chosen_model,
+                                "messages": [
+                                    {"role": "system", "content": system_prompt},
+                                    {"role": "user", "content": user_prompt},
+                                ],
+                                "temperature": 0.85,
+                                "max_tokens": 4096,
+                                "reasoning": {"enabled": False},
+                            },
+                        ),
+                        timeout=90.0,
                     )
                 net_error = None
                 break
-            except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError, httpx.WriteError, httpx.PoolTimeout) as exc:
+            except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError, httpx.WriteError, httpx.PoolTimeout, asyncio.TimeoutError) as exc:
                 net_error = exc
-                if net_try < 4:
+                if net_try < 1:
                     await asyncio.sleep(5 * (net_try + 1))
                     continue
                 break
